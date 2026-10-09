@@ -4,7 +4,7 @@
 // POST { conta?: "traveleiros", rotina: "diaria" | "stories" | "backfill" }
 // Header obrigatório: x-cron-secret = social_config.cron_secret
 //
-//  diaria   → perfil IG/FB (snapshot), 50 posts recentes de cada rede + insights,
+//  diaria   → perfil IG/FB (snapshot), posts recentes (IG 30, FB 25) + insights,
 //             métricas diárias da conta (30 dias) — roda 00h BRT
 //  stories  → stories ativos do IG + insights (efêmeros 24h) — a cada 3h
 //  backfill → pagina o histórico completo de posts (cursor salvo) e completa os
@@ -62,7 +62,7 @@ async function igInsightsPost(c: Conexao, post: { post_id: string; tipo: string 
   });
 }
 
-async function igPostsRecentes(sb: SupabaseClient, c: Conexao, limite = 50) {
+async function igPostsRecentes(sb: SupabaseClient, c: Conexao, limite = 30) {
   const r = await graph<{ data: any[] }>(`/${c.ig_user_id}/media`, { fields: IG_MEDIA_FIELDS, limit: limite }, c.page_token);
   const rows = (r.data ?? []).map((p) => igPostRow(c, p));
   if (rows.length) await sb.from("social_posts").upsert(rows, { onConflict: "rede,post_id" });
@@ -120,7 +120,7 @@ async function igMetricasConta(sb: SupabaseClient, c: Conexao) {
 }
 
 // ---------------- Facebook ----------------
-const FB_POST_FIELDS = "id,message,created_time,permalink_url,full_picture,status_type,attachments{media_type,type,media},shares,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)";
+const FB_POST_FIELDS = "id,message,created_time,permalink_url,full_picture,status_type,attachments{media_type,type},shares,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)";
 
 function fbTipo(p: any): string {
   const a = p.attachments?.data?.[0];
@@ -176,8 +176,13 @@ async function fbInsightsPost(c: Conexao, post: { post_id: string; tipo: string 
   });
 }
 
-async function fbPostsRecentes(sb: SupabaseClient, c: Conexao, limite = 50) {
-  const r = await graph<{ data: any[] }>(`/${c.fb_page_id}/posts`, { fields: FB_POST_FIELDS, limit: limite }, c.page_token);
+async function fbPostsRecentes(sb: SupabaseClient, c: Conexao, limite = 25) {
+  // A Graph às vezes recusa lotes de posts de Página ("reduce the amount of data"): reduz e tenta de novo
+  let r: { data: any[] } = { data: [] };
+  for (;;) {
+    try { r = await graph<{ data: any[] }>(`/${c.fb_page_id}/posts`, { fields: FB_POST_FIELDS, limit: limite }, c.page_token); break; }
+    catch (e) { if (e instanceof GraphError && e.code === 1 && limite > 5) { limite = Math.max(5, Math.floor(limite / 2)); continue; } throw e; }
+  }
   const rows = (r.data ?? []).map((p) => fbPostRow(c, p));
   if (rows.length) await sb.from("social_posts").upsert(rows, { onConflict: "rede,post_id" });
   for (const row of rows) {
@@ -239,16 +244,30 @@ async function salvarEstado(sb: SupabaseClient, c: Conexao, rede: string, cursor
 async function backfill(sb: SupabaseClient, c: Conexao, t0: number) {
   const res: Record<string, unknown> = {};
   // 1) Histórico de posts, página a página (cursor persistido)
-  const redes: [string, string, string, (p: any) => any][] = [];
-  if (c.ig_user_id) redes.push(["instagram", `/${c.ig_user_id}/media`, IG_MEDIA_FIELDS, (p) => igPostRow(c, p)]);
-  redes.push(["facebook", `/${c.fb_page_id}/posts`, FB_POST_FIELDS, (p) => fbPostRow(c, p)]);
-  for (const [rede, path, fields, toRow] of redes) {
+  // Página do FB aceita lotes menores (a Graph recusa "reduce the amount of data" com 100)
+  const redes: [string, string, string, (p: any) => any, number][] = [];
+  if (c.ig_user_id) redes.push(["instagram", `/${c.ig_user_id}/media`, IG_MEDIA_FIELDS, (p) => igPostRow(c, p), 50]);
+  redes.push(["facebook", `/${c.fb_page_id}/posts`, FB_POST_FIELDS, (p) => fbPostRow(c, p), 25]);
+  for (const [rede, path, fields, toRow, lote] of redes) {
     const st = await estado(sb, c, rede);
     if (st.completo) { res[`${rede}_posts`] = "completo"; continue; }
     let next: string | null = st.cursor;
-    let paginas = 0, total = 0;
+    let paginas = 0, total = 0, limite = lote;
     while (Date.now() - t0 < ORCAMENTO_MS * 0.5) {
-      const r: any = next ? await graph(next) : await graph(path, { fields, limit: 100 }, c.page_token);
+      let r: any;
+      try {
+        if (next) {
+          const u = new URL(next);
+          if (Number(u.searchParams.get("limit") ?? limite) > limite) u.searchParams.set("limit", String(limite));
+          r = await graph(u.toString());
+        } else {
+          r = await graph(path, { fields, limit: limite }, c.page_token);
+        }
+      } catch (e) {
+        // "Please reduce the amount of data" (code 1): pede lotes menores e tenta de novo
+        if (e instanceof GraphError && e.code === 1 && limite > 5) { limite = Math.max(5, Math.floor(limite / 2)); continue; }
+        throw e;
+      }
       const rows = (r.data ?? []).map(toRow);
       if (rows.length) await sb.from("social_posts").upsert(rows, { onConflict: "rede,post_id" });
       total += rows.length; paginas++;
@@ -256,7 +275,7 @@ async function backfill(sb: SupabaseClient, c: Conexao, t0: number) {
       await salvarEstado(sb, c, rede, next, !next);
       if (!next) break;
     }
-    res[`${rede}_posts`] = { paginas, total, completo: !next };
+    res[`${rede}_posts`] = { paginas, total, limite, completo: paginas > 0 && !next };
   }
   // 2) Insights pendentes (mais recentes primeiro), até acabar o orçamento
   let feitos = 0;
