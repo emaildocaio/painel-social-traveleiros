@@ -13,6 +13,7 @@ declare
   r jsonb := '{}'::jsonb;
   falhas text[] := '{}';
   n int; j jsonb; t text;
+  v_ma uuid; v_mb uuid; v_ta uuid; v_tb uuid; v_fa uuid; v_fb uuid;
 
 begin
   -- ---------------- preparação (como postgres) ----------------
@@ -41,6 +42,17 @@ begin
   exception when unique_violation then r := r || '{"bloqueio_ig_duplicado":"recusado ✔"}';
   end;
 
+  -- base de conhecimento: mídia/fila/transcrição/segmentos/falantes para A e B
+  insert into public.hn_falantes (workspace_id, nome, tipo) values (wa, 'Apresentador A', 'apresentador') returning id into v_fa;
+  insert into public.hn_falantes (workspace_id, nome, tipo) values (wb, 'Apresentador B', 'apresentador') returning id into v_fb;
+  insert into public.hn_midia (conta_id, rede, post_id, video_id) values (ca, 'facebook', 'teste-a-1', 'vid-a') returning id into v_ma;
+  insert into public.hn_midia (conta_id, rede, post_id, video_id) values (cb, 'facebook', 'teste-b-1', 'vid-b') returning id into v_mb;
+  insert into public.hn_fila_processamento (midia_id, conta_id, status) values (v_ma, ca, 'pendente'), (v_mb, cb, 'pendente');
+  insert into public.hn_transcricoes (midia_id, conta_id, classe, texto_completo) values (v_ma, ca, 'fala', 'fala A') returning id into v_ta;
+  insert into public.hn_transcricoes (midia_id, conta_id, classe, texto_completo) values (v_mb, cb, 'fala', 'fala B') returning id into v_tb;
+  insert into public.hn_segmentos (transcricao_id, conta_id, ordem, inicio_s, fim_s, texto, falante_id) values
+    (v_ta, ca, 0, 0, 1.5, 'oi A', v_fa), (v_tb, cb, 0, 0, 1.5, 'oi B', v_fb);
+
   -- ---------------- usuário A ----------------
   execute 'set local role authenticated';
   perform set_config('request.jwt.claims', json_build_object('sub', ua, 'role', 'authenticated')::text, true);
@@ -53,6 +65,22 @@ begin
   if n <> 0 then falhas := falhas || 'A vê posts de B/Traveleiros'; end if;
   select count(*) into n from public.hn_workspaces;            r := r || jsonb_build_object('A_workspaces', n);
   if n <> 1 then falhas := falhas || 'A vê workspaces de outros'; end if;
+  -- base de conhecimento: A só enxerga o que é dele
+  select count(*) into n from public.hn_midia;                 r := r || jsonb_build_object('A_midia', n);
+  if n <> 1 then falhas := falhas || 'A vê mídia de outros'; end if;
+  select count(*) into n from public.hn_fila_processamento;    r := r || jsonb_build_object('A_fila', n);
+  if n <> 1 then falhas := falhas || 'A vê a fila de outros'; end if;
+  select count(*) into n from public.hn_transcricoes;          r := r || jsonb_build_object('A_transcricoes', n);
+  if n <> 1 then falhas := falhas || 'A vê transcrições de outros'; end if;
+  select count(*) into n from public.hn_segmentos;             r := r || jsonb_build_object('A_segmentos', n);
+  if n <> 1 then falhas := falhas || 'A vê segmentos de outros'; end if;
+  select count(*) into n from public.hn_falantes;             r := r || jsonb_build_object('A_falantes', n);
+  if n <> 1 then falhas := falhas || 'A vê falantes de outros'; end if;
+  begin
+    insert into public.hn_midia (conta_id, rede, video_id) values (ca, 'facebook', 'invasao-a');
+    falhas := falhas || 'A conseguiu escrever em hn_midia';
+  exception when insufficient_privilege then r := r || '{"A_escrita_midia":"sem permissão ✔"}';
+  end;
   j := public.hn_feed();                                       r := r || jsonb_build_object('A_feed_conta', j -> 'conta' ->> 'slug');
   if j -> 'conta' ->> 'slug' <> 'teste-a' then falhas := falhas || 'hn_feed de A não abriu teste-a'; end if;
   begin
@@ -109,7 +137,7 @@ begin
   -- ---------------- anon ----------------
   execute 'set local role anon';
   perform set_config('request.jwt.claims', '{"role":"anon"}', true);
-  foreach t in array array['social_posts','social_contas','hn_workspaces','hn_membros','social_conexoes','social_metricas_diarias'] loop
+  foreach t in array array['social_posts','social_contas','hn_workspaces','hn_membros','social_conexoes','social_metricas_diarias','hn_midia','hn_fila_processamento','hn_transcricoes','hn_segmentos','hn_falantes'] loop
     begin
       execute format('select count(*) from public.%I', t) into n;
       falhas := falhas || ('anon leu ' || t);

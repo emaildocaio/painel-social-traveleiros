@@ -1,0 +1,9 @@
+# Dado biométrico, áudio e saídas nunca vão para o git (serviço externo).
+.venv/
+audio/
+saida/
+perfis_de_voz/
+catalogo/*.jsonl
+__pycache__/
+._*
+.DS_Store
